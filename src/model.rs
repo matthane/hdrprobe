@@ -16,7 +16,7 @@ fn is_false(b: &bool) -> bool {
 /// correct consumer (renaming/removing a field, changing a type, unit, presence
 /// condition, or the meaning of an existing value). Any bump must update
 /// `docs/SCHEMA.md` and the golden shape test below in the same change.
-pub const SCHEMA_VERSION: &str = "3.0";
+pub const SCHEMA_VERSION: &str = "3.1";
 
 /// A per-file failure, emitted to the machine output stream only under
 /// `--errors`: one object per failed file, beside the ordinary `Report`s (an
@@ -431,7 +431,7 @@ pub struct Hdr {
     pub content_light: Option<ContentLight>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct MasteringDisplay {
     /// cd/m² (nits).
     pub max_luminance: f64,
@@ -592,7 +592,10 @@ pub struct DolbyVision {
     pub bl_compatibility_id: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<String>,
-    /// "CM v2.9" / "CM v4.0" from L254.
+    /// Content-mapping version(s) found, from L254: "CM v4.0" when every RPU
+    /// read carries it, "CM v2.9" when none does, "CM v2.9 + v4.0" when both
+    /// kinds were read (see `mixed`). A cumulative readout over
+    /// the RPUs actually read, so a sampled report can miss a mix.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cm_version: Option<String>,
     /// Distinct L5 active areas seen across samples (sampled, may be incomplete).
@@ -666,6 +669,54 @@ pub struct DolbyVision {
     /// Exhaustive per-level census, present only under `--full`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub census: Option<DvCensus>,
+    /// Every distinct value of the single-valued RPU fields, present only when
+    /// at least one of them read more than one. No production varies these
+    /// across a title, so presence marks a file assembled from differently
+    /// authored pieces (a spliced intro, a release-group remux). The single
+    /// fields keep the first value read; this lists all of them, the way
+    /// dovi_tool's summary does. A provenance observation, not a verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<MixedRpu>,
+}
+
+/// The splice report: for each single-valued Dolby Vision field that read more
+/// than one distinct value, all of them, in order of first appearance (profile
+/// numbers sorted). A list is present only when it holds two or more values;
+/// at most 32 distinct values are recorded per field.
+#[derive(Debug, Serialize, Default)]
+pub struct MixedRpu {
+    /// RPU profile numbers as libdovi reads each RPU. With no container DV
+    /// config, `profile` then lists them too ("5 + 8") and resolves no
+    /// compatibility digit; a container config keeps `profile` authoritative.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rpu_profile: Vec<u8>,
+    /// `["CM v2.9", "CM v4.0"]` when both kinds were read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cm_version: Vec<String>,
+    /// The DV grade's mastering luminance ranges (the DM header's
+    /// `source_min/max_pq`); `primaries` stays absent here, the gamuts being
+    /// listed separately in `l9_mastering` because an RPU's L9 and its DM
+    /// header vary independently.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mastering_display: Vec<MasteringDisplay>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub l6: Vec<L6>,
+    /// L9 mastering-display gamut names (or "custom"/"unknown").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub l9_mastering: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub l11: Vec<L11>,
+}
+
+impl MixedRpu {
+    pub fn is_empty(&self) -> bool {
+        self.rpu_profile.is_empty()
+            && self.cm_version.is_empty()
+            && self.mastering_display.is_empty()
+            && self.l6.is_empty()
+            && self.l9_mastering.is_empty()
+            && self.l11.is_empty()
+    }
 }
 
 /// The metadata-cadence verdict plus the consecutive-frame evidence behind it.
@@ -742,7 +793,7 @@ pub struct AssumedCanvas {
 
 /// The RPU's L11 content-type block. All three fields ride one block, so a
 /// present `l11` always carries all of them.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct L11 {
     /// Content type, named per Dolby's L11 definitions: "Default", "Movies",
     /// "Game", "Sport", "User Generated Content", or "Unknown" for values
@@ -766,7 +817,7 @@ pub struct ActiveArea {
     pub bottom: u16,
 }
 
-#[derive(Debug, Serialize, Clone, Copy)]
+#[derive(Debug, Serialize, Clone, Copy, PartialEq)]
 pub struct L6 {
     pub max_cll: u16,
     pub max_fall: u16,
@@ -930,7 +981,7 @@ mod tests {
                 reconstructed_bit_depth: Some(12),
                 bl_compatibility_id: Some(6),
                 compatibility: Some("HDR10-compatible".to_string()),
-                cm_version: Some("CM v4.0".to_string()),
+                cm_version: Some("CM v2.9 + v4.0".to_string()),
                 l5_active_areas: vec![ActiveArea {
                     width: 3840,
                     height: 1608,
@@ -979,6 +1030,23 @@ mod tests {
                     scene_cuts: 5,
                     dm_version_index: Some(2),
                     level_presence: vec![LevelPresence { level: 1, rpus_with: 722 }],
+                }),
+                mixed: Some(MixedRpu {
+                    rpu_profile: vec![7, 8],
+                    cm_version: vec!["CM v2.9".to_string(), "CM v4.0".to_string()],
+                    mastering_display: vec![MasteringDisplay {
+                        max_luminance: 1000.0,
+                        min_luminance: 0.0001,
+                        primaries: None,
+                        primaries_level: None,
+                    }],
+                    l6: vec![L6 { max_cll: 737, max_fall: 130, max_mastering: 1000, min_mastering: 1, zeroed: false }],
+                    l9_mastering: vec!["DCI-P3 D65".to_string(), "BT.2020".to_string()],
+                    l11: vec![L11 {
+                        content: "Movies".to_string(),
+                        white_point: "D65".to_string(),
+                        reference_mode: true,
+                    }],
                 }),
             }),
             hdr10plus: Some(Hdr10Plus {
@@ -1148,6 +1216,19 @@ mod tests {
             "video_tracks[].dolby_vision.census.dm_version_index",
             "video_tracks[].dolby_vision.census.level_presence[].level",
             "video_tracks[].dolby_vision.census.level_presence[].rpus_with",
+            "video_tracks[].dolby_vision.mixed.rpu_profile[]",
+            "video_tracks[].dolby_vision.mixed.cm_version[]",
+            "video_tracks[].dolby_vision.mixed.mastering_display[].max_luminance",
+            "video_tracks[].dolby_vision.mixed.mastering_display[].min_luminance",
+            "video_tracks[].dolby_vision.mixed.l6[].max_cll",
+            "video_tracks[].dolby_vision.mixed.l6[].max_fall",
+            "video_tracks[].dolby_vision.mixed.l6[].max_mastering",
+            "video_tracks[].dolby_vision.mixed.l6[].min_mastering",
+            "video_tracks[].dolby_vision.mixed.l6[].zeroed",
+            "video_tracks[].dolby_vision.mixed.l9_mastering[]",
+            "video_tracks[].dolby_vision.mixed.l11[].content",
+            "video_tracks[].dolby_vision.mixed.l11[].white_point",
+            "video_tracks[].dolby_vision.mixed.l11[].reference_mode",
             "video_tracks[].hdr10plus.application_version",
             "video_tracks[].hdr10plus.num_windows",
             "video_tracks[].hdr10plus.profile",
@@ -1235,9 +1316,9 @@ mod tests {
 
     #[test]
     fn schema_version_matches_the_documented_one() {
-        assert_eq!(SCHEMA_VERSION, "3.0");
+        assert_eq!(SCHEMA_VERSION, "3.1");
         let v = serde_json::to_value(maximal_report()).unwrap();
-        assert_eq!(v["hdrprobe_schema_version"], "3.0");
+        assert_eq!(v["hdrprobe_schema_version"], "3.1");
         // The HDR10+ profile char must serialize as a one-character string, as
         // documented, not as a number.
         assert_eq!(v["video_tracks"][0]["hdr10plus"]["profile"], "B");
