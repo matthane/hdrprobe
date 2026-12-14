@@ -14,7 +14,7 @@ To refresh it after a dependency change: `cargo about generate about.hbs -o THIR
 
 | License | Crates |
 |---|---|
-| MIT License | 58 |
+| MIT License | 55 |
 | Apache License 2.0 | 1 |
 | ISC License | 1 |
 | Unicode License v3 | 1 |
@@ -863,37 +863,6 @@ SOFTWARE.
 
 Used by:
 
-- **owo-colors 4.3.0** — <https://github.com/owo-colors/owo-colors>
-
-```
-MIT License
-
-Copyright (c) 2020 - present The owo-colors Developers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-## MIT License
-
-Used by:
-
 - **funty 2.0.0** — <https://github.com/myrrlyn/funty>
 
 ```
@@ -1057,8 +1026,6 @@ Used by:
 - **serde_derive 1.0.228** — <https://github.com/serde-rs/serde>
 - **serde_json 1.0.150** — <https://github.com/serde-rs/json>
 - **syn 2.0.118** — <https://github.com/dtolnay/syn>
-- **thiserror-impl 2.0.18** — <https://github.com/dtolnay/thiserror>
-- **thiserror 2.0.18** — <https://github.com/dtolnay/thiserror>
 - **unicode-ident 1.0.24** — <https://github.com/dtolnay/unicode-ident>
 - **zmij 1.0.21** — <https://github.com/dtolnay/zmij>
 
