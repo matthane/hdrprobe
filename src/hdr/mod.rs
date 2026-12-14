@@ -91,6 +91,12 @@ pub fn assemble(demux: &TrackDemux, dv: Option<&DolbyVision>, sei: &SeiFindings)
     let hdr10_base = dv.is_some_and(|d| {
         crate::dv::ccid::hdr10_base(ccid, crate::dv::levels::profile_major(&d.profile))
     });
+    // A splice whose RPUs carry several L6 blocks (or several L9 gamuts) has
+    // no single value to stand in for the base layer's own, so the fallbacks
+    // below abstain rather than promote the first one read.
+    let mixed = dv.and_then(|d| d.mixed.as_ref());
+    let l6_single = !mixed.is_some_and(|m| !m.l6.is_empty());
+    let l9_single = !mixed.is_some_and(|m| !m.l9_mastering.is_empty());
 
     // Prefer container mastering, then the SEI ST.2086 message, then DV L6.
     // This line means the *base layer's own* declared display, so the L6
@@ -105,7 +111,7 @@ pub fn assemble(demux: &TrackDemux, dv: Option<&DolbyVision>, sei: &SeiFindings)
         .clone()
         .or_else(|| sei.mastering.clone())
         .or_else(|| {
-            hdr10_base.then_some(())?;
+            (hdr10_base && l6_single).then_some(())?;
             dv.and_then(|d| d.l6.as_ref()).map(|l6| MasteringDisplay {
                 max_luminance: l6.max_mastering as f64,
                 min_luminance: l6.min_mastering as f64 / 10000.0,
@@ -113,8 +119,11 @@ pub fn assemble(demux: &TrackDemux, dv: Option<&DolbyVision>, sei: &SeiFindings)
                 // coded video gamut — a P3-mastered title still carries BT.2020
                 // CICP, so tagging with CICP would misstate the display. No L9
                 // (CM v2.9) → no tag, never a guess.
-                primaries: dv.and_then(|d| d.l9_mastering.clone()),
-                primaries_level: dv.and_then(|d| d.l9_mastering.as_ref()).map(|_| 9),
+                primaries: dv.and_then(|d| d.l9_mastering.clone()).filter(|_| l9_single),
+                primaries_level: dv
+                    .and_then(|d| d.l9_mastering.as_ref())
+                    .filter(|_| l9_single)
+                    .map(|_| 9),
             })
         });
 
@@ -126,7 +135,7 @@ pub fn assemble(demux: &TrackDemux, dv: Option<&DolbyVision>, sei: &SeiFindings)
     // so falling back would render noise. A CLL the container/SEI actually
     // signals still shows — observed bytes are always reported.
     let content_light = demux.content_light.or(sei.content_light).or_else(|| {
-        hdr10_base.then_some(())?;
+        (hdr10_base && l6_single).then_some(())?;
         dv.and_then(|d| d.l6.as_ref()).map(|l6| crate::model::ContentLight::new(l6.max_cll, l6.max_fall))
     });
 
@@ -224,6 +233,41 @@ mod tests {
         let h = super::assemble(&td, Some(&dv), &SeiFindings::default());
         assert_eq!(h.format, "Dolby Vision");
         assert_eq!(h.base, None, "no viewable base, no field");
+    }
+
+    /// The HDR section's L6 fallbacks stand in for an HDR10 base layer's own
+    /// static metadata; a splice carrying several L6 blocks has no single one
+    /// to promote, so both abstain, and several L9 gamuts drop the tag.
+    #[test]
+    fn l6_fallbacks_abstain_on_a_splice() {
+        use crate::container::{Codec, DvConfig, NalFormat, TrackDemux};
+        use crate::hdr::sei::SeiFindings;
+        use crate::model::{MixedRpu, L6};
+        let td = TrackDemux::new(Codec::Hevc, NalFormat::AnnexB);
+        let cfg = DvConfig {
+            profile: 8,
+            level: None,
+            bl_present: true,
+            el_present: false,
+            rpu_present: true,
+            bl_compatibility_id: Some(1),
+        };
+        let l6 = |cll| L6 { max_cll: cll, max_fall: 100, max_mastering: 1000, min_mastering: 1, zeroed: false };
+        let mut dv = crate::dv::levels::container_only(&cfg, false);
+        dv.l6 = Some(l6(1051));
+        dv.l9_mastering = Some("DCI-P3 D65".to_string());
+        let h = super::assemble(&td, Some(&dv), &SeiFindings::default());
+        assert_eq!(h.content_light.map(|c| c.max_cll), Some(1051), "one L6 falls back");
+        assert_eq!(h.mastering_display.and_then(|m| m.primaries).as_deref(), Some("DCI-P3 D65"));
+
+        dv.mixed = Some(MixedRpu { l9_mastering: vec!["DCI-P3 D65".into(), "BT.2020".into()], ..Default::default() });
+        let h = super::assemble(&td, Some(&dv), &SeiFindings::default());
+        let md = h.mastering_display.expect("one L6 still falls back");
+        assert_eq!(md.primaries, None, "several gamuts: no tag");
+
+        dv.mixed = Some(MixedRpu { l6: vec![l6(1051), l6(224)], ..Default::default() });
+        let h = super::assemble(&td, Some(&dv), &SeiFindings::default());
+        assert!(h.content_light.is_none() && h.mastering_display.is_none(), "several L6: abstain");
     }
 
     #[test]

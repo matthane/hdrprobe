@@ -379,6 +379,14 @@ fn track_sections(
     if o.show_dv {
         if let Some(dv) = &t.dolby_vision {
             let _ = writeln!(s, "{}", c.section("Dolby Vision"));
+            // A spliced title (`dv.mixed`) lists every distinct value on the
+            // line it belongs to, the way dovi_tool's summary does, with one
+            // short chip; on a sampled read the list may be incomplete, so the
+            // line takes the sampled footnote. Lines holding one value are
+            // untouched, which keeps every real production's report as it was.
+            let mixed = dv.mixed.as_ref();
+            let sampled = dv.coverage == crate::model::Coverage::Sampled;
+            let mixed_chip = || format!("  {}", c.warn("mixed"));
 
             if let Some(census) = &dv.census {
                 // Census stats lead the section (consistent across all input
@@ -434,7 +442,27 @@ fn track_sections(
                     String::new()
                 };
                 let profile = c.bright(&dv.profile.clone());
-                kv_styled(s, c, "Profile", &format!("{profile}{unconverted}{deprecated}"));
+                // RPUs disagreeing on the profile. With no container config
+                // the label already lists them ("5 + 8"); a config keeps the
+                // label authoritative, so the RPUs' own numbers ride beside it.
+                let (rpu_profiles, chip, mark) = match mixed.filter(|m| !m.rpu_profile.is_empty()) {
+                    Some(m) => {
+                        let list = if dv.profile.contains('+') {
+                            String::new()
+                        } else {
+                            let p = m.rpu_profile.iter().map(u8::to_string).collect::<Vec<_>>();
+                            c.value(&format!(" · RPU {}", p.join(" + ")))
+                        };
+                        (list, mixed_chip(), if sampled { notes.mark(SAMPLED_NOTE) } else { "" })
+                    }
+                    None => (String::new(), String::new(), ""),
+                };
+                kv_styled(
+                    s,
+                    c,
+                    &format!("Profile{mark}"),
+                    &format!("{profile}{rpu_profiles}{chip}{unconverted}{deprecated}"),
+                );
             }
 
             // The DV level only defines the codec bit-rate envelope; it says
@@ -443,10 +471,17 @@ fn track_sections(
             if let Some(cm) = &dv.cm_version {
                 // Only the content-mapping version: "present" is implied by the
                 // section header, and the EL type (MEL/FEL) is already on the
-                // Profile line. `cm_version` is stored as "CM v2.9"/"CM v4.0";
-                // drop the redundant "CM " since the label spells it out.
+                // Profile line. `cm_version` is stored as "CM v2.9"/"CM v4.0"/
+                // "CM v2.9 + v4.0"; drop the redundant "CM " since the label
+                // spells it out.
                 let ver = cm.strip_prefix("CM ").unwrap_or(cm);
-                kv(s, c, "Content mapping", ver);
+                // Both versions read: the value already names both ("v2.9 +
+                // v4.0"); the chip marks it as a splice.
+                let (chip, mark) = match mixed.filter(|m| !m.cm_version.is_empty()) {
+                    Some(_) => (mixed_chip(), if sampled { notes.mark(SAMPLED_NOTE) } else { "" }),
+                    None => (String::new(), ""),
+                };
+                kv_styled(s, c, &format!("Content mapping{mark}"), &format!("{}{chip}", c.value(ver)));
             }
 
             // The reconstructed ("VDR") signal depth from the RPU header —
@@ -466,17 +501,35 @@ fn track_sections(
             // RPU, the Level-0 global `<MasteringDisplay>` in a DV XML — so it
             // rides along with its provenance tagged, like the trim targets'.
             if let Some(md) = &dv.mastering_display {
-                let prim = md
-                    .primaries
-                    .as_ref()
-                    .map(|p| {
-                        let tag = md
-                            .primaries_level
-                            .map(|l| format!("{} ", c.prov(&format!("L{l}"))))
-                            .unwrap_or_default();
-                        format!("{} {}{}", c.value(p), tag, c.value("· "))
-                    })
-                    .unwrap_or_default();
+                // A splice lists every gamut and every luminance range read.
+                // They are separate lists, as in dovi_tool, because an RPU's
+                // L9 and its DM header vary independently: pairing them would
+                // claim a correspondence nothing recorded.
+                let mixed_l9 = mixed.map(|m| m.l9_mastering.as_slice()).filter(|l| !l.is_empty());
+                let mixed_lum =
+                    mixed.map(|m| m.mastering_display.as_slice()).filter(|l| !l.is_empty());
+                let prim = match mixed_l9 {
+                    Some(names) => {
+                        let tag = c.prov("L9");
+                        let list = names
+                            .iter()
+                            .map(|n| format!("{} {tag}", c.value(n)))
+                            .collect::<Vec<_>>()
+                            .join(&c.value(" + "));
+                        format!("{list} {}", c.value("· "))
+                    }
+                    None => md
+                        .primaries
+                        .as_ref()
+                        .map(|p| {
+                            let tag = md
+                                .primaries_level
+                                .map(|l| format!("{} ", c.prov(&format!("L{l}"))))
+                                .unwrap_or_default();
+                            format!("{} {}{}", c.value(p), tag, c.value("· "))
+                        })
+                        .unwrap_or_default(),
+                };
                 // The grade out-brights the base layer's declared mastering: a
                 // FEL whose residual likely carries highlights the BL lacks, so
                 // stripping the EL (e.g. a P7 -> P8 conversion) would lose them.
@@ -495,12 +548,27 @@ fn track_sections(
                     .as_ref()
                     .map(|_| format!("  {}", c.warn("MDP mismatch")))
                     .unwrap_or_default();
-                let lum = c.value(&format!(
-                    "max {}  min {} cd/m²",
-                    fmt_num(md.max_luminance),
-                    fmt_num(md.min_luminance)
-                ));
-                kv_styled(s, c, "Mastering", &format!("{}{}{}{}", prim, lum, mismatch, expansion));
+                let range = |m: &crate::model::MasteringDisplay| {
+                    format!("max {}  min {}", fmt_num(m.max_luminance), fmt_num(m.min_luminance))
+                };
+                let lum = match mixed_lum {
+                    Some(list) => c.value(&format!(
+                        "{} cd/m²",
+                        list.iter().map(range).collect::<Vec<_>>().join(" + ")
+                    )),
+                    None => c.value(&format!("{} cd/m²", range(md))),
+                };
+                let (chip, mark) = if mixed_l9.is_some() || mixed_lum.is_some() {
+                    (mixed_chip(), if sampled { notes.mark(SAMPLED_NOTE) } else { "" })
+                } else {
+                    (String::new(), "")
+                };
+                kv_styled(
+                    s,
+                    c,
+                    &format!("Mastering{mark}"),
+                    &format!("{}{}{}{}{}", prim, lum, chip, mismatch, expansion),
+                );
             }
             if !dv.trim_targets.is_empty() {
                 // The target set is a union over the RPUs actually read, and the
@@ -582,9 +650,25 @@ fn track_sections(
                 crate::dv::levels::profile_major(&dv.profile),
             );
             if let Some(l6) = dv.l6.as_ref().filter(|_| hdr10_base) {
-                let flag = if l6.zeroed { format!("  {}", c.warn("zeroed")) } else { String::new() };
-                let light = c.value(&format!("MaxCLL {} · MaxFALL {}", l6.max_cll, l6.max_fall));
-                kv_styled(s, c, "L6 content light", &format!("{}{}", light, flag));
+                // A splice lists every distinct light level. Two L6 blocks may
+                // differ only in their mastering half, which this line does not
+                // show, so the list is deduplicated as rendered and a line that
+                // still reads as one value takes no chip.
+                let all = mixed.map(|m| m.l6.as_slice()).filter(|l| !l.is_empty()).unwrap_or(std::slice::from_ref(l6));
+                let mut shown: Vec<String> = Vec::new();
+                for v in all {
+                    let flag = if v.zeroed { format!("  {}", c.warn("zeroed")) } else { String::new() };
+                    let one = format!("{}{flag}", c.value(&format!("MaxCLL {} · MaxFALL {}", v.max_cll, v.max_fall)));
+                    if !shown.contains(&one) {
+                        shown.push(one);
+                    }
+                }
+                let (chip, mark) = if shown.len() > 1 {
+                    (mixed_chip(), if sampled { notes.mark(SAMPLED_NOTE) } else { "" })
+                } else {
+                    (String::new(), "")
+                };
+                kv_styled(s, c, &format!("L6 content light{mark}"), &format!("{}{chip}", shown.join(&c.value(" + "))));
             }
             // L9 folds into the Mastering line above when recognized; a
             // standalone line remains only when it couldn't ride there (no
@@ -593,17 +677,29 @@ fn track_sections(
                 dv.mastering_display.as_ref().is_some_and(|m| m.primaries.is_some());
             if !l9_on_mastering {
                 if let Some(l9) = &dv.l9_mastering {
-                    kv(s, c, "L9 mastering", l9);
+                    match mixed.filter(|m| !m.l9_mastering.is_empty()) {
+                        Some(m) => {
+                            let mark = if sampled { notes.mark(SAMPLED_NOTE) } else { "" };
+                            let list = c.value(&m.l9_mastering.join(" + "));
+                            kv_styled(s, c, &format!("L9 mastering{mark}"), &format!("{list}{}", mixed_chip()));
+                        }
+                        None => kv(s, c, "L9 mastering", l9),
+                    }
                 }
             }
             if let Some(l11) = &dv.l11 {
-                let rm = if l11.reference_mode { " · reference mode" } else { "" };
-                kv(
-                    s,
-                    c,
-                    "L11 APO",
-                    &format!("{} · white point {}{}", l11.content, l11.white_point, rm),
-                );
+                let one = |v: &crate::model::L11| {
+                    let rm = if v.reference_mode { " · reference mode" } else { "" };
+                    format!("{} · white point {}{}", v.content, v.white_point, rm)
+                };
+                match mixed.filter(|m| !m.l11.is_empty()) {
+                    Some(m) => {
+                        let mark = if sampled { notes.mark(SAMPLED_NOTE) } else { "" };
+                        let list = c.value(&m.l11.iter().map(one).collect::<Vec<_>>().join(" + "));
+                        kv_styled(s, c, &format!("L11 APO{mark}"), &format!("{list}{}", mixed_chip()));
+                    }
+                    None => kv(s, c, "L11 APO", &one(l11)),
+                }
             }
             if let Some(census) = &dv.census {
                 let levels = census
@@ -741,7 +837,9 @@ pub fn render_divider(o: &RenderOpts) -> String {
 /// One-line summary for `--quiet` — one line *per video track*: a
 /// single-track file keeps the exact historical shape, a multi-track file
 /// tags each line `[k/N]` so per-track facts stay unambiguous and
-/// grep/awk-friendly.
+/// grep/awk-friendly. A spliced RPU stream (`dolby_vision.mixed`) appends the
+/// text report's `(mixed)` chip to the DV part, so a library scan surfaces
+/// it without JSON; every unspliced line is unchanged.
 pub fn render_quiet(r: &Report) -> String {
     let n = r.video_tracks.len();
     r.video_tracks
@@ -750,7 +848,8 @@ pub fn render_quiet(r: &Report) -> String {
         .map(|(i, t)| {
             let mut parts = Vec::new();
             if let Some(dv) = &t.dolby_vision {
-                parts.push(format!("DV {}", dv.profile.clone()));
+                let mixed = if dv.mixed.is_some() { " (mixed)" } else { "" };
+                parts.push(format!("DV {}{mixed}", dv.profile));
             }
             if let Some(hdr) = &t.hdr {
                 parts.push(hdr.format.clone());
@@ -1786,10 +1885,75 @@ mod tests {
     #[test]
     fn a_deprecated_combination_chips_the_profile_line() {
         let dv = |deprecated| crate::model::DolbyVision {
+            deprecated_combination: deprecated,
+            ..dv_fixture()
+        };
+        let mut track = test_track("HEVC", 3840, None);
+        track.dolby_vision = Some(dv(true));
+        let out = render(&test_report(vec![track]), &opts(false, 1, 1));
+        assert!(out.contains("Profile"), "profile line present");
+        assert!(out.contains("8.5  (Deprecated combination)"), "chip missing:\n{out}");
+
+        let mut track = test_track("HEVC", 3840, None);
+        track.dolby_vision = Some(dv(false));
+        let out = render(&test_report(vec![track]), &opts(false, 1, 1));
+        assert!(!out.contains("Deprecated combination"), "chip fired without the flag");
+    }
+
+    /// A splice lists every distinct value on the line it belongs to, with the
+    /// `mixed` chip; the line is footnoted on a sampled read (a sample can miss
+    /// a value) and unmarked on a full one, and a line holding one value is
+    /// untouched. No real corpus file is spliced, so this pins the rendering.
+    #[test]
+    fn a_splice_lists_every_value_on_its_line() {
+        use crate::model::{Coverage, MasteringDisplay, MixedRpu};
+        let lum = |max: f64| MasteringDisplay {
+            max_luminance: max,
+            min_luminance: 0.0001,
+            primaries: None,
+            primaries_level: None,
+        };
+        let out_for = |mixed: Option<MixedRpu>, coverage: Coverage| {
+            let mut track = test_track("HEVC", 3840, None);
+            track.dolby_vision = Some(crate::model::DolbyVision {
+                cm_version: Some("CM v2.9 + v4.0".to_string()),
+                mastering_display: Some(lum(1000.0)),
+                coverage,
+                mixed,
+                ..dv_fixture()
+            });
+            render(&test_report(vec![track]), &opts(false, 1, 1))
+        };
+        let splice = || MixedRpu {
+            rpu_profile: vec![7, 8],
+            cm_version: vec!["CM v2.9".into(), "CM v4.0".into()],
+            mastering_display: vec![lum(1000.0), lum(4000.0)],
+            l9_mastering: vec!["DCI-P3 D65".into(), "BT.2020".into()],
+            ..Default::default()
+        };
+        let out = out_for(Some(splice()), Coverage::Sampled);
+        for line in [
+            "Profile*          8.5 · RPU 7 + 8  (mixed)",
+            "Content mapping*  v2.9 + v4.0  (mixed)",
+            "Mastering*        DCI-P3 D65 [L9] + BT.2020 [L9] · max 1000  min 0.0001 + max 4000  min 0.0001 cd/m²  (mixed)",
+        ] {
+            assert!(out.contains(line), "missing {line:?}:\n{out}");
+        }
+        assert!(out.contains(SAMPLED_NOTE), "sampled footnote missing:\n{out}");
+        let out = out_for(Some(splice()), Coverage::Full);
+        assert!(out.contains("Content mapping   v2.9 + v4.0  (mixed)"), "full scan is unmarked:\n{out}");
+        let out = out_for(None, Coverage::Sampled);
+        assert!(!out.contains("mixed"), "no splice, no chip:\n{out}");
+        assert!(out.contains("Mastering         max 1000  min 0.0001 cd/m²"), "single value untouched:\n{out}");
+    }
+
+    /// The DV object the chip tests vary one field at a time.
+    fn dv_fixture() -> crate::model::DolbyVision {
+        crate::model::DolbyVision {
             profile: "8.5".to_string(),
             compat_source: Some(crate::model::CompatSource::Declared),
             pq_reshaping: false,
-            deprecated_combination: deprecated,
+            deprecated_combination: false,
             structure: None,
             level: None,
             level_source: None,
@@ -1815,18 +1979,8 @@ mod tests {
             coverage: crate::model::Coverage::Sampled,
             metadata_cadence: None,
             census: None,
-        };
-        let mut track = test_track("HEVC", 3840, None);
-        track.dolby_vision = Some(dv(true));
-        let out = render(&test_report(vec![track]), &opts(false, 1, 1));
-        assert!(out.contains("Profile"), "profile line present");
-        assert!(out.contains("8.5  (Deprecated combination)"), "chip missing:
-{out}");
-
-        let mut track = test_track("HEVC", 3840, None);
-        track.dolby_vision = Some(dv(false));
-        let out = render(&test_report(vec![track]), &opts(false, 1, 1));
-        assert!(!out.contains("Deprecated combination"), "chip fired without the flag");
+            mixed: None,
+        }
     }
 
     /// Multi-track reports render one rule-titled group per track with the
@@ -1885,6 +2039,25 @@ mod tests {
             test_track("HEVC", 1920, None),
         ]));
         assert_eq!(two, "show.mkv [1/2]  SDR · 3840×2160\nshow.mkv [2/2]  SDR · 1920×1080");
+    }
+
+    /// A spliced RPU stream carries the `(mixed)` chip on its quiet line; the
+    /// same track without `mixed` keeps the historical shape.
+    #[test]
+    fn quiet_line_marks_a_splice() {
+        let mut track = test_track("HEVC", 3840, None);
+        track.dolby_vision = Some(dv_fixture());
+        let plain = render_quiet(&test_report(vec![track]));
+        assert_eq!(plain, "show.mkv  DV 8.5 · SDR · 3840×2160");
+        let mut track = test_track("HEVC", 3840, None);
+        let mut dv = dv_fixture();
+        dv.mixed = Some(crate::model::MixedRpu {
+            cm_version: vec!["CM v2.9".into(), "CM v4.0".into()],
+            ..Default::default()
+        });
+        track.dolby_vision = Some(dv);
+        let spliced = render_quiet(&test_report(vec![track]));
+        assert_eq!(spliced, "show.mkv  DV 8.5 (mixed) · SDR · 3840×2160");
     }
 
     /// The between-reports divider is a full-width heavy rule (`━`, distinct

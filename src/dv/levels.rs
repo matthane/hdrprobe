@@ -18,7 +18,7 @@ use crate::dv::ccid;
 use crate::model::{
     ActiveArea, ColorSource, CompatSource, Coverage, DolbyVision, DvCensus,
     FelBrightnessExpansion, L11, L6, LevelPresence, LevelSource, MasteringDisplay,
-    MasteringPrimariesMismatch, MetadataCadence, TrimTarget,
+    MasteringPrimariesMismatch, MetadataCadence, MixedRpu, TrimTarget,
 };
 
 /// Metadata levels we census, in report order.
@@ -37,7 +37,12 @@ const FINGERPRINT_LEVELS: &[u8] = &[1, 2, 3, 5, 6, 8, 9, 10, 11, 254, 255];
 
 #[derive(Default)]
 pub struct DvAggregate {
-    profile: Option<u8>,
+    /// Distinct RPU profile numbers (libdovi's reading of each RPU), in order
+    /// of first appearance. The first is the historical first-wins value; more
+    /// than one is a title spliced from differently profiled pieces, reported
+    /// as found (`dolby_vision.mixed`) the way dovi_tool's summary lists
+    /// "Profiles: 5, 8".
+    rpu_profiles: Vec<u8>,
     el_type: Option<DoviELType>,
     /// The RPU header's `vdr_bit_depth` (the composer's reconstructed-signal
     /// depth), from the first RPU whose header carried the sequence-info block.
@@ -46,25 +51,36 @@ pub struct DvAggregate {
     /// decided at finalize (FEL only).
     vdr_bit_depth: Option<u8>,
     rpu_count: usize,
-    cm_v40: bool,
+    /// RPUs whose DM data carried the L254 block (the CM v4.0 marker) and
+    /// RPUs whose DM data did not (CM v2.9), over every RPU folded. Both
+    /// nonzero is a title assembled from differently authored pieces: no
+    /// production changes CM version mid-title, so the mix is reported as
+    /// found rather than resolved to either side.
+    cm_v40_rpus: usize,
+    cm_v29_rpus: usize,
     /// L254 dm_version_index (CM v4.0 sub-version), from the first RPU carrying it.
     dm_version_index: Option<u8>,
     /// Distinct L5 offset rectangles (left, right, top, bottom).
     l5_offsets: Vec<(u16, u16, u16, u16)>,
-    /// DV mastering-display luminance range from the vdr_dm_data header
-    /// (`source_min_pq`, `source_max_pq`, 12-bit PQ codes), first RPU carrying
-    /// it. This is the grade's own mastering display — on a Profile 7 title it
-    /// can exceed the base layer's ST.2086 SEI (e.g. a 4000-nit DV grade over a
-    /// 1000-nit HDR10 base).
-    source_pq: Option<(u16, u16)>,
-    l6: Option<L6>,
-    l9_primary: Option<u8>,
-    /// L9 custom chromaticities (R,G,B,WP x/y in 0.15 fixed point, ÷32767),
-    /// carried only by the 17-byte form (index 255).
-    l9_custom: Option<[u16; 8]>,
-    l11_content: Option<u8>,
-    l11_white_point: Option<u8>,
-    l11_ref_mode: Option<bool>,
+    /// Distinct DV mastering-display luminance ranges from the vdr_dm_data
+    /// header (`source_min_pq`, `source_max_pq`, 12-bit PQ codes), in order of
+    /// first appearance. This is the grade's own mastering display — on a
+    /// Profile 7 title it can exceed the base layer's ST.2086 SEI (e.g. a
+    /// 4000-nit DV grade over a 1000-nit HDR10 base).
+    ///
+    /// This and the three lists below are the title-stable single values,
+    /// kept as every distinct value read rather than the first: a real title
+    /// carries one of each, so the first entry is what the report has always
+    /// shown, and a second is a splice (dovi_tool lists them all too). An
+    /// RPU lacking the level adds nothing: absence is not a value.
+    source_pqs: Vec<(u16, u16)>,
+    l6s: Vec<L6>,
+    /// L9 blocks: the source primary index plus, for the 17-byte form (index
+    /// 255), the custom chromaticities (R,G,B,WP x/y in 0.15 fixed point,
+    /// ÷32767).
+    l9s: Vec<(u8, Option<[u16; 8]>)>,
+    /// L11 blocks: (content type, white point, reference-mode flag).
+    l11s: Vec<(u8, u8, bool)>,
     /// L2 trim targets in nits (self-contained: L2 carries its own target_max_pq).
     trim_targets: BTreeSet<u32>,
     /// Distinct L8 target-display indices seen; resolved to nits at finalize via
@@ -141,7 +157,7 @@ impl DvAggregate {
 
     fn fold(&mut self, rpu: &DoviRpu, weight: usize, scene_cuts: usize) {
         self.rpu_count += weight;
-        self.profile.get_or_insert(rpu.dovi_profile);
+        push_distinct(&mut self.rpu_profiles, rpu.dovi_profile);
         if self.el_type.is_none() {
             self.el_type = rpu.el_type.clone();
         }
@@ -170,8 +186,8 @@ impl DvAggregate {
         }
         // Mastering-display range of the DV grade, from the DM data header.
         // Title-stable in practice; a zero max is an absent/defaulted value.
-        if self.source_pq.is_none() && dm.source_max_pq > 0 {
-            self.source_pq = Some((dm.source_min_pq, dm.source_max_pq));
+        if dm.source_max_pq > 0 {
+            push_distinct(&mut self.source_pqs, (dm.source_min_pq, dm.source_max_pq));
         }
         // Per-level presence census over the levels we care about.
         for &lvl in CENSUS_LEVELS {
@@ -181,9 +197,13 @@ impl DvAggregate {
         }
 
         // CM version comes from the L254 block (CM v4.0 marker), not a guess.
+        // Counted per RPU rather than latched, so a title carrying both kinds
+        // (a spliced intro, a release-group remux) reports both.
         if let Some(ExtMetadataBlock::Level254(b)) = dm.get_block(254) {
-            self.cm_v40 = true;
+            self.cm_v40_rpus += weight;
             self.dm_version_index.get_or_insert(b.dm_version_index);
+        } else {
+            self.cm_v29_rpus += weight;
         }
 
         for block in dm.level_blocks_iter(5) {
@@ -200,42 +220,35 @@ impl DvAggregate {
             }
         }
 
-        if self.l6.is_none() {
-            if let Some(ExtMetadataBlock::Level6(b)) = dm.get_block(6) {
-                self.l6 = Some(L6 {
+        if let Some(ExtMetadataBlock::Level6(b)) = dm.get_block(6) {
+            push_distinct(
+                &mut self.l6s,
+                L6 {
                     max_cll: b.max_content_light_level,
                     max_fall: b.max_frame_average_light_level,
                     max_mastering: b.max_display_mastering_luminance,
                     min_mastering: b.min_display_mastering_luminance,
                     zeroed: b.max_content_light_level == 0 && b.max_frame_average_light_level == 0,
-                });
-            }
+                },
+            );
         }
 
-        if self.l9_primary.is_none() {
-            if let Some(ExtMetadataBlock::Level9(b)) = dm.get_block(9) {
-                self.l9_primary = Some(b.source_primary_index);
-                if b.length > 1 {
-                    self.l9_custom = Some([
-                        b.source_primary_red_x,
-                        b.source_primary_red_y,
-                        b.source_primary_green_x,
-                        b.source_primary_green_y,
-                        b.source_primary_blue_x,
-                        b.source_primary_blue_y,
-                        b.source_primary_white_x,
-                        b.source_primary_white_y,
-                    ]);
-                }
-            }
+        if let Some(ExtMetadataBlock::Level9(b)) = dm.get_block(9) {
+            let custom = (b.length > 1).then_some([
+                b.source_primary_red_x,
+                b.source_primary_red_y,
+                b.source_primary_green_x,
+                b.source_primary_green_y,
+                b.source_primary_blue_x,
+                b.source_primary_blue_y,
+                b.source_primary_white_x,
+                b.source_primary_white_y,
+            ]);
+            push_distinct(&mut self.l9s, (b.source_primary_index, custom));
         }
 
-        if self.l11_content.is_none() {
-            if let Some(ExtMetadataBlock::Level11(b)) = dm.get_block(11) {
-                self.l11_content = Some(b.content_type);
-                self.l11_white_point = Some(b.whitepoint);
-                self.l11_ref_mode = Some(b.reference_mode_flag);
-            }
+        if let Some(ExtMetadataBlock::Level11(b)) = dm.get_block(11) {
+            push_distinct(&mut self.l11s, (b.content_type, b.whitepoint, b.reference_mode_flag));
         }
 
         // L2 trim targets: target_max_pq (12-bit PQ) -> nits.
@@ -278,11 +291,18 @@ impl DvAggregate {
         // the profile *number*: libdovi's RPU profile can't express AV1 P10
         // (it reports 5/8), and the container box is authoritative anyway. For
         // raw AV1 (no container config) the DV profile is 10 by construction.
-        let rpu_profile = self.profile?;
+        //
+        // With no config, RPUs disagreeing on the profile (a splice) leave no
+        // single number to report: the label lists them all ("5 + 8"), and
+        // everything keyed on one profile (the compatibility digit, the colour
+        // a profile defines, the HDR10-base gate) abstains rather than picking
+        // one. A config still wins outright, whatever the RPUs say.
+        let rpu_profile = *self.rpu_profiles.first()?;
         let profile = match cfg {
-            Some(c) => c.profile,
-            None if is_av1 => 10,
-            None => rpu_profile,
+            Some(c) => Some(c.profile),
+            None if is_av1 => Some(10),
+            None if self.rpu_profiles.len() > 1 => None,
+            None => Some(rpu_profile),
         };
 
         let el_type = self.el_type.as_ref().map(|t| match t {
@@ -306,16 +326,26 @@ impl DvAggregate {
         // (inference from the base layer's signalled VUI) needs the track's
         // colour, so it runs as a main.rs post-pass — `fill_inferred_compat`.
         let declared = cfg.and_then(|c| c.bl_compatibility_id).or(self.compat_override);
-        let (compat_id, compat_source) = resolve_compat(profile, declared);
-        let profile_str = dv_profile_label(profile, compat_id, el_type.as_deref());
+        let (compat_id, compat_source) = match profile {
+            Some(p) => resolve_compat(p, declared),
+            None => (None, None),
+        };
+        let profile_str = match profile {
+            Some(p) => dv_profile_label(p, compat_id, el_type.as_deref()),
+            None => mixed_profiles_label(&self.rpu_profiles),
+        };
 
         // Presence: prefer explicit container flags (translated to the logical
         // track by `track_presence`), else derive from profile — with the same
         // dual-track override, since a folded group holds both layers whatever
         // the surviving declaration says.
+        let dual_layer_profile = match profile {
+            Some(p) => p == 7,
+            None => self.rpu_profiles.contains(&7),
+        };
         let (bl, el, rpu) = match cfg {
             Some(c) => track_presence(c, dual_track),
-            None => (true, profile == 7 || dual_track, true),
+            None => (true, dual_layer_profile || dual_track, true),
         };
 
         // A dual-layer-authored RPU in an EL-less carriage: the NLQ composer
@@ -354,7 +384,19 @@ impl DvAggregate {
             })
             .collect();
 
-        let cm_version = Some(if self.cm_v40 { "CM v4.0".to_string() } else { "CM v2.9".to_string() });
+        // A cumulative readout of what was read, never a vote: a mixed title
+        // names both versions instead of picking the one that "should" win.
+        let mixed_cm_versions = self.cm_v40_rpus > 0 && self.cm_v29_rpus > 0;
+        let cm_version = Some(
+            if mixed_cm_versions {
+                "CM v2.9 + v4.0"
+            } else if self.cm_v40_rpus > 0 {
+                "CM v4.0"
+            } else {
+                "CM v2.9"
+            }
+            .to_string(),
+        );
 
         let compatibility = compat_id.and_then(ccid::compatibility_label).map(str::to_string);
 
@@ -385,14 +427,44 @@ impl DvAggregate {
         // (including P3-D65-mastered titles, both CM v2.9 ones per their BL
         // MDCV and CM v4.0 ones per their own L9), and P5/P20 carry the
         // IPTPQc2 crosstalk matrix. Don't reintroduce matrix matching.
-        let l9_label = l9_label(self.l9_primary, self.l9_custom);
+        let l9_labels = distinct_values(self.l9s.iter().filter_map(|&(i, c)| l9_label(Some(i), c)));
+        let l9_label = l9_labels.first().cloned();
         let l9_recognized =
             l9_label.clone().filter(|l| l != "custom" && l != "unknown");
-        let mastering_display = self.source_pq.map(source_pq_to_mastering).map(|mut m| {
+        let masterings = distinct_values(self.source_pqs.iter().copied().map(source_pq_to_mastering));
+        let mastering_display = masterings.first().cloned().map(|mut m| {
             m.primaries_level = l9_recognized.is_some().then_some(9);
             m.primaries = l9_recognized;
             m
         });
+        let l11s: Vec<L11> = distinct_values(self.l11s.iter().map(|&(ct, wp, rm)| L11 {
+            content: content_type_name(ct),
+            white_point: white_point_name(wp),
+            reference_mode: rm,
+        }));
+
+        // Every single-valued field that read more than one distinct value,
+        // all values listed: the splice report. Absent on any title whose
+        // RPUs agree, which is every real production.
+        let more = |n: usize| n > 1;
+        let mixed = MixedRpu {
+            rpu_profile: if more(self.rpu_profiles.len()) {
+                let mut p = self.rpu_profiles.clone();
+                p.sort_unstable();
+                p
+            } else {
+                Vec::new()
+            },
+            cm_version: if mixed_cm_versions {
+                vec!["CM v2.9".to_string(), "CM v4.0".to_string()]
+            } else {
+                Vec::new()
+            },
+            mastering_display: if more(masterings.len()) { masterings } else { Vec::new() },
+            l6: if more(self.l6s.len()) { self.l6s.clone() } else { Vec::new() },
+            l9_mastering: if more(l9_labels.len()) { l9_labels } else { Vec::new() },
+            l11: if more(l11s.len()) { l11s.clone() } else { Vec::new() },
+        };
 
         Some(DolbyVision {
             profile: profile_str,
@@ -400,8 +472,9 @@ impl DvAggregate {
             // Video-path fact: `main.rs` sets it once the base layer is known
             // to exist (`flag_pq_reshaping`).
             pq_reshaping: false,
-            deprecated_combination: compat_id
-                .is_some_and(|id| ccid::deprecated_combination(profile, id)),
+            deprecated_combination: profile
+                .zip(compat_id)
+                .is_some_and(|(p, id)| ccid::deprecated_combination(p, id)),
             structure,
             level: cfg.and_then(|c| c.level),
             // `derived` is filled by `fill_derived_level` (main.rs only) when
@@ -426,7 +499,7 @@ impl DvAggregate {
             // the RPU alone can't decide either.
             fel_brightness_expansion: None,
             mastering_primaries_mismatch: None,
-            l6: self.l6,
+            l6: self.l6s.first().copied(),
             l9_mastering: l9_label,
             // The three L11 fields ride one block and fill together
             // (`fold_dm`), so the triple is total whenever content is Some.
@@ -438,21 +511,50 @@ impl DvAggregate {
             // ContentType and IntendedWhitePoint, which is why Dolby's
             // metadata-levels article lists L11 with two args, not three.
             // libdovi decodes it out of the white-point byte (value 16+wp).
-            l11: match (self.l11_content, self.l11_white_point, self.l11_ref_mode) {
-                (Some(ct), Some(wp), Some(rm)) => Some(L11 {
-                    content: content_type_name(ct),
-                    white_point: white_point_name(wp),
-                    reference_mode: rm,
-                }),
-                _ => None,
-            },
+            l11: l11s.into_iter().next(),
             trim_targets,
             rpu_count: self.rpu_count,
             coverage: if full { Coverage::Full } else { Coverage::Sampled },
             metadata_cadence,
             census,
+            mixed: (!mixed.is_empty()).then_some(mixed),
         })
     }
+}
+
+/// The most distinct values one field records. A real title carries one and a
+/// splice a handful; the cap only bounds the linear `contains` against a
+/// pathological per-frame-varying input under `--full` (the L5 set's shape).
+const MAX_DISTINCT: usize = 32;
+
+/// Append `v` unless already present, in order of first appearance.
+fn push_distinct<T: PartialEq>(list: &mut Vec<T>, v: T) {
+    if list.len() < MAX_DISTINCT && !list.contains(&v) {
+        list.push(v);
+    }
+}
+
+/// Distinct values in order of first appearance, compared after conversion to
+/// what the report states: two raw codes that name the same nits or the same
+/// gamut are one value to a reader, so they must not read as a splice.
+fn distinct_values<T: PartialEq>(it: impl Iterator<Item = T>) -> Vec<T> {
+    let mut out = Vec::new();
+    for v in it {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// The profile label for config-less RPUs that disagree: every number, sorted,
+/// joined like the report's other multi-value lines ("5 + 8"). It carries no
+/// compatibility digit, since no single profile exists to resolve one, and
+/// `profile_major` reads it as no profile at all.
+fn mixed_profiles_label(profiles: &[u8]) -> String {
+    let mut p = profiles.to_vec();
+    p.sort_unstable();
+    p.iter().map(u8::to_string).collect::<Vec<_>>().join(" + ")
 }
 
 /// Fingerprint of a DM payload's *content*: every extension-metadata block
@@ -564,6 +666,7 @@ pub fn container_only(cfg: &DvConfig, dual_track: bool) -> DolbyVision {
         coverage: Coverage::None,
         metadata_cadence: None,
         census: None,
+        mixed: None,
     }
 }
 
@@ -579,6 +682,11 @@ pub fn container_only(cfg: &DvConfig, dual_track: bool) -> DolbyVision {
 /// expansion.
 pub fn flag_fel_brightness_expansion(dv: &mut DolbyVision, bl_max_nits: Option<f64>) {
     if dv.el_type.as_deref() != Some("FEL") {
+        return;
+    }
+    // Several grade displays read (a splice): no single one to compare, so
+    // the verdict abstains rather than pick one.
+    if dv.mixed.as_ref().is_some_and(|m| !m.mastering_display.is_empty()) {
         return;
     }
     let Some(rpu_max) = dv.mastering_display.as_ref().map(|m| m.max_luminance) else { return };
@@ -605,6 +713,10 @@ pub fn flag_fel_brightness_expansion(dv: &mut DolbyVision, bl_max_nits: Option<f
 /// which has no base layer to disagree with. Either side unrecognized or
 /// absent: no comparison, never a guess.
 pub fn flag_mastering_primaries_mismatch(dv: &mut DolbyVision, bl_primaries: Option<&str>) {
+    // Several L9 gamuts read (a splice): no single one to compare.
+    if dv.mixed.as_ref().is_some_and(|m| !m.l9_mastering.is_empty()) {
+        return;
+    }
     let Some(l9) = dv
         .mastering_display
         .as_ref()
@@ -845,6 +957,11 @@ pub fn fill_derived_color(
 /// and its shape is fixed by `dv_profile_label` right above. Shared with the
 /// two consumers of `ccid::hdr10_base`, whose Profile-8 fallback needs it.
 pub(crate) fn profile_major(label: &str) -> Option<u8> {
+    // A spliced title's "5 + 8" names no single profile; reading its first
+    // token would quietly turn it into Profile 5 for every consumer.
+    if label.contains('+') {
+        return None;
+    }
     label.split(['.', ' ']).next()?.parse().ok()
 }
 
@@ -1466,6 +1583,168 @@ mod tests {
             _ => panic!("test RPU carries an L1 block"),
         }
         r
+    }
+
+    /// The shared real RPU forced to one CM version: with the CM v4.0
+    /// extension payload (whose L254 block is the marker the readout keys on)
+    /// or without it, which is exactly what a CM v2.9 RPU is.
+    fn rpu_cm(v40: bool) -> DoviRpu {
+        use dolby_vision::rpu::extension_metadata::{CmV40DmData, DmData};
+        let mut r = real_rpu();
+        let dm = r.vdr_dm_data.as_mut().expect("test RPU has DM data");
+        dm.cmv40_metadata = v40.then(|| DmData::V40(CmV40DmData::default_safe()));
+        assert_eq!(dm.get_block(254).is_some(), v40, "fixture carries L254 iff v4.0");
+        r
+    }
+
+    #[test]
+    fn cm_version_is_a_cumulative_readout_never_a_vote() {
+        let fold = |rpus: &[(bool, usize)], full: bool| {
+            let mut agg = DvAggregate::default();
+            for &(v40, frames) in rpus {
+                agg.add_repeated(&rpu_cm(v40), frames, 0);
+            }
+            agg.finalize(3840, 2160, None, full, false, false).unwrap()
+        };
+        let cm_mixed = |dv: &DolbyVision| dv.mixed.as_ref().map(|m| m.cm_version.clone());
+        // Uniform titles keep their single version, with no splice report.
+        let dv = fold(&[(true, 10)], false);
+        assert_eq!(dv.cm_version.as_deref(), Some("CM v4.0"));
+        assert!(dv.mixed.is_none(), "a uniform title reports no splice");
+        let dv = fold(&[(false, 10)], false);
+        assert_eq!(dv.cm_version.as_deref(), Some("CM v2.9"));
+        assert!(dv.mixed.is_none(), "a uniform title reports no splice");
+        // The issue #14 shape: a short v4.0 intro ahead of a v2.9 body. A vote
+        // would say v2.9 and the old latch said v4.0; the readout names both,
+        // however lopsided the split and in either order.
+        for rpus in [[(true, 48), (false, 200_000)], [(false, 200_000), (true, 1)]] {
+            for full in [false, true] {
+                let dv = fold(&rpus, full);
+                assert_eq!(dv.cm_version.as_deref(), Some("CM v2.9 + v4.0"));
+                assert_eq!(cm_mixed(&dv), Some(vec!["CM v2.9".to_string(), "CM v4.0".to_string()]));
+            }
+        }
+        // The intro's L254 sub-version is still reported: it is in the file.
+        assert_eq!(fold(&[(true, 1), (false, 5)], true).census.unwrap().dm_version_index, Some(2));
+    }
+
+    /// A CM v4.0 RPU varied in the title-stable single values a splice can
+    /// disagree on: RPU profile, DM-header mastering max, L6 MaxCLL, L9 index.
+    fn rpu_varied(profile: u8, max_pq: u16, max_cll: u16, l9: u8) -> DoviRpu {
+        let mut r = rpu_cm(true);
+        r.dovi_profile = profile;
+        let dm = r.vdr_dm_data.as_mut().unwrap();
+        dm.source_max_pq = max_pq;
+        dm.replace_metadata_level(ExtMetadataBlock::Level6(
+            dolby_vision::rpu::extension_metadata::blocks::ExtMetadataBlockLevel6 {
+                max_display_mastering_luminance: 1000,
+                min_display_mastering_luminance: 1,
+                max_content_light_level: max_cll,
+                max_frame_average_light_level: 100,
+            },
+        ))
+        .unwrap();
+        match dm.get_block_mut(9) {
+            Some(ExtMetadataBlock::Level9(b)) => b.source_primary_index = l9,
+            _ => panic!("CM v4.0 fixture carries L9"),
+        }
+        r
+    }
+
+    #[test]
+    fn a_splice_lists_every_distinct_value_and_keeps_the_first() {
+        let fold = |rpus: &[&DoviRpu], cfg: Option<&DvConfig>| {
+            let mut agg = DvAggregate::default();
+            for r in rpus {
+                agg.add(r);
+            }
+            agg.finalize(3840, 2160, cfg, false, false, false).unwrap()
+        };
+        let intro = rpu_varied(8, 3079, 1051, 0); // 1000 nits, DCI-P3 D65
+        let body = rpu_varied(7, 3696, 224, 2); // 4000 nits, BT.2020
+        // Repeats of one value are one value: no splice.
+        assert!(fold(&[&body, &body, &body], None).mixed.is_none());
+
+        let dv = fold(&[&intro, &body, &intro, &body], None);
+        let m = dv.mixed.as_ref().expect("a splice is reported");
+        assert_eq!(m.rpu_profile, vec![7, 8], "sorted profile numbers");
+        assert!(m.cm_version.is_empty(), "both pieces are CM v4.0");
+        let lum: Vec<f64> = m.mastering_display.iter().map(|d| d.max_luminance).collect();
+        assert_eq!(lum, vec![1000.0, 4000.0], "first-appearance order");
+        assert!(m.mastering_display.iter().all(|d| d.primaries.is_none()), "gamuts list apart");
+        assert_eq!(m.l6.iter().map(|l| l.max_cll).collect::<Vec<_>>(), vec![1051, 224]);
+        assert_eq!(m.l9_mastering, vec!["DCI-P3 D65".to_string(), "BT.2020".to_string()]);
+        // The single fields keep the first value read, exactly as before.
+        let md = dv.mastering_display.as_ref().unwrap();
+        assert_eq!((md.max_luminance, md.primaries.as_deref()), (1000.0, Some("DCI-P3 D65")));
+        assert_eq!(dv.l6.unwrap().max_cll, 1051);
+
+        // No config: no single profile exists, so the label lists both and
+        // nothing resolves from one (no digit, no provenance, no major).
+        assert_eq!(dv.profile, "7 + 8");
+        assert_eq!((dv.bl_compatibility_id, dv.compat_source), (None, None));
+        assert_eq!(profile_major(&dv.profile), None);
+        assert!(dv.el_present, "a Profile 7 RPU still implies the in-band EL");
+        // A config keeps the profile authoritative; the RPUs' list stays.
+        let cfg = DvConfig {
+            profile: 8,
+            level: None,
+            bl_present: true,
+            el_present: false,
+            rpu_present: true,
+            bl_compatibility_id: Some(1),
+        };
+        let dv = fold(&[&intro, &body], Some(&cfg));
+        assert_eq!(dv.profile, "8.1");
+        assert_eq!(dv.mixed.unwrap().rpu_profile, vec![7, 8]);
+    }
+
+    #[test]
+    fn single_value_verdicts_abstain_on_a_splice() {
+        let cfg = DvConfig {
+            profile: 7,
+            level: None,
+            bl_present: true,
+            el_present: true,
+            rpu_present: true,
+            bl_compatibility_id: Some(6),
+        };
+        let splice = |field: &str| {
+            let mut d = container_only(&cfg, false);
+            d.el_type = Some("FEL".to_string());
+            d.mastering_display = Some(MasteringDisplay {
+                max_luminance: 4000.0,
+                min_luminance: 0.0001,
+                primaries: Some("DCI-P3 D65".to_string()),
+                primaries_level: Some(9),
+            });
+            let mut m = MixedRpu::default();
+            match field {
+                "lum" => m.mastering_display = vec![MasteringDisplay {
+                    max_luminance: 1000.0,
+                    min_luminance: 0.0001,
+                    primaries: None,
+                    primaries_level: None,
+                }; 2],
+                _ => m.l9_mastering = vec!["DCI-P3 D65".to_string(), "BT.2020".to_string()],
+            }
+            d.mixed = Some(m);
+            d
+        };
+        // Each verdict would fire on the first value read; with several, it
+        // has no single one to compare and stays silent.
+        let mut d = splice("lum");
+        flag_fel_brightness_expansion(&mut d, Some(1000.0));
+        assert!(d.fel_brightness_expansion.is_none());
+        let mut d = splice("l9");
+        flag_mastering_primaries_mismatch(&mut d, Some("BT.2020"));
+        assert!(d.mastering_primaries_mismatch.is_none());
+        // And the same values unmixed do fire, so the gate is the cause.
+        let mut d = splice("lum");
+        d.mixed = None;
+        flag_fel_brightness_expansion(&mut d, Some(1000.0));
+        flag_mastering_primaries_mismatch(&mut d, Some("BT.2020"));
+        assert!(d.fel_brightness_expansion.is_some() && d.mastering_primaries_mismatch.is_some());
     }
 
     #[test]

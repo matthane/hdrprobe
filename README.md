@@ -1,6 +1,6 @@
 ```
 █ █ █▀▄ █▀█ █▀█ █▀█ █▀█ █▄▄ █▀▀
-█▀█ █▄▀ █▀▄ █▀▀ █▀▄ █▄█ █▄█ ██▄  v1.0.1
+█▀█ █▄▀ █▀▄ █▀▀ █▀▄ █▄█ █▄█ ██▄  v1.1.0
 ```
 
 Fast HDR, HDR10+, and Dolby Vision metadata inspector.
@@ -189,6 +189,7 @@ Some lines carry a highlighted badge when the metadata shows something worth a s
 | `MDP mismatch` | DV Mastering | The mastering display recorded in the Dolby Vision metadata differs from the one the base layer signals for itself. The two describe different stages of the pipeline: the base layer carries the display its own grade was done on, while the Dolby Vision value is the display chosen for the Dolby Vision pass, which is a later step often done in a different suite and sometimes by a different colorist. They can differ with neither being wrong, which is why no specification requires them to match, and it appears in first-party Dolby content as readily as in re-encodes. A provenance clue about how the stream was put together, not an error |
 | `FEL brightness expansion` | DV Mastering | The Dolby Vision grade's mastering display is brighter than the one declared for the base layer (for example a 4000-nit grade over a 1000-nit HDR10 base): the base layer is a tone-mapped rendition of a brighter master, and the full-enhancement layer's residual is what restores those highlights, so stripping it (a Profile 7 to 8 conversion) would discard them |
 | `Deprecated combination` | DV Profile | The profile and compatibility id pair into a combination Dolby has withdrawn (`8.3`, `8.5`). Profile 8 itself is current and the older profiles are fine; only these two pairings are ones no encoder should now produce. An observation about how the stream was authored, not a playability claim |
+| `mixed` | DV Profile, Content mapping, Mastering, L6, L9, L11, and the `--quiet` line | The Dolby Vision metadata disagrees with itself across the file, so the line lists every value found (for example `v2.9 + v4.0`). A real production keeps these the same for the whole title, yet some releases are detected with mixed values. hdrprobe reports what it found without picking a winner, and skips the cross-checks that would need a single value; treat the file with care before converting or tagging it. |
 | `Unconverted RPU` | DV Profile | The RPU still carries the dual-layer composer metadata of its source (typically a UHD Blu-ray Profile 7 title), but this stream has no enhancement layer: the RPU was carried into a single-layer transcode without being converted first. Playback is unaffected, but tools that guess a profile from the RPU can be misled by the leftover metadata; the out-of-spec `10.6` some AV1 transcodes declare is exactly this. Converting the RPU (for example with `dovi_tool`) before the encode avoids it |
 
 These are observations about the metadata, not errors; the file still plays. They surface
@@ -197,9 +198,9 @@ inconsistencies a normal player silently ignores but a remuxer or encoder may ca
 A row label can also carry a footnote mark (`*`, `†`), spelled out once at the foot of the
 report:
 
-- **Sampled.** By default, RPU-derived sets (trim targets, L5 offsets and active areas) come
-  from a spread of sample points, so the set may be incomplete. `--full` reads every RPU and
-  drops the mark.
+- **Sampled.** By default, RPU-derived sets (trim targets, L5 offsets and active areas, and any
+  line marked `mixed`) come from a spread of sample points, so the set may be incomplete.
+  `--full` reads every RPU and drops the mark.
 - **Assumed canvas.** Dolby Vision sidecar files carry no resolution, so their L5 active areas
   are computed against an assumed 3840×2160 master.
 

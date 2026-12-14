@@ -1,6 +1,6 @@
 # hdrprobe JSON output schema
 
-**Schema version: 3.0**
+**Schema version: 3.1**
 
 This document is the field-by-field reference for hdrprobe's machine-readable output, the
 contract external scripts can rely on. It is maintained against the report model in
@@ -530,7 +530,7 @@ SL-HDR metadata predates the current MDCV box for the third.
 
 | Field | Type | Presence | Description |
 |---|---|---|---|
-| `profile` | string | always | `<major>.<minor>`, e.g. `"8.1"`, `"5.0"`, `"10.4"`, `"20.0"`. Dual-layer profiles (4, 7) append the enhancement-layer kind: `"7.6 (FEL)"`, `"4.2 (MEL)"`. The minor is the resolved compatibility id; `compat_source` says how it was resolved. Only a Profile 8 that resolves nothing prints a convention minor (`8.1`), and only Profiles 10 and 20 can print a bare major (`"10"`, `"20"`) when their base layer does not separate the ids they admit |
+| `profile` | string | always | `<major>.<minor>`, e.g. `"8.1"`, `"5.0"`, `"10.4"`, `"20.0"`. Dual-layer profiles (4, 7) append the enhancement-layer kind: `"7.6 (FEL)"`, `"4.2 (MEL)"`. The minor is the resolved compatibility id; `compat_source` says how it was resolved. Only a Profile 8 that resolves nothing prints a convention minor (`8.1`), and only Profiles 10 and 20 can print a bare major (`"10"`, `"20"`) when their base layer does not separate the ids they admit. One more form exists for an input with no container DV config whose RPUs disagree on the profile: every RPU profile number, sorted and joined, e.g. `"5 + 8"`. It has no minor (no single profile exists to resolve one), `compat_source`, `bl_compatibility_id` and `compatibility` are absent, and `mixed.rpu_profile` lists the same numbers. A container config always keeps `profile` in its ordinary form |
 | `compat_source` | string | optional | Provenance of `bl_compatibility_id`, in descending order of evidence: `"declared"` (a container `dvcC`/`dvvC`/TS descriptor, or a DV CM XML's `GenerateProfile`), `"spec"` (fixed by the profile's own definition -- Dolby pairs profiles 4, 5, 7 and 9, and the legacy 0-3 and 6, with exactly one id, so no stream evidence is needed), `"inferred"` (deduced from the base layer's signalled VUI for a profile admitting several ids, and only when exactly one candidate survives), or `"assumed"` (Profile 8's convention default, no evidence). **The `assumed` rung resolves the label only**: `bl_compatibility_id` and `compatibility` stay absent, because a display convention is not a value the stream carries. Absent when nothing resolved the id and the profile has no convention either |
 | `structure` | string | optional | Layer/track layout, present only for dual-layer content: `"Single track, dual layer"` or `"Dual track, dual layer"` |
 | `level` | integer | optional | DV level, from the container `dvcC`/`dvvC`/TS descriptor when one declares it. When no config carries a level (an authentic disc M2TS, where UHD-BD signals DV via the playlist rather than the PMT, or a raw elementary stream) it is derived from the coded stream's resolution and frame rate against the Dolby level table (smallest level admitting `width x height x fps` and the width) and tagged `"derived"` in `level_source`. The derivation is a pixel-rate floor: the level's bitrate/tier axis is not probed. Absent for metadata sidecars (no coded stream) and when the frame rate is unknown |
@@ -545,7 +545,7 @@ SL-HDR metadata predates the current MDCV box for the third.
 | `compatibility` | string | optional | Human name for the id above: `"no cross-compatibility"`, `"HDR10-compatible"`, `"SDR-compatible"`, `"HLG-compatible"`, `"Ultra HD Blu-ray-compatible"`. Absent for ids outside that set, and whenever `bl_compatibility_id` is |
 | `pq_reshaping` | boolean | only when `true` | The base layer's actual transfer characteristic is Dolby's proprietary "PQ with reshaping" rather than the plain PQ its VUI names. Dolby states this for compatibility id 0 outright: a transfer characteristic of 16 there generally indicates PQ, but the actual proprietary characteristic, even when signalled as 16, is PQ with reshaping. It has no CICP code point, so it cannot live in `color.transfer`, which stays a strict CICP projection. Set for any resolved id of 0 on a video input; never for a metadata sidecar, which has no base layer whose transfer it could describe |
 | `deprecated_combination` | boolean | only when `true` | The profile and compatibility id pair into a combination Dolby has withdrawn: `8.3` or `8.5`, the two rows of the specification's Annex I that name a pairing rather than a whole profile. Profile 8 itself is current, and the legacy *profiles* Annex I also lists (0, 1, 2, 3, 4, 6) are not flagged -- plenty of real content uses them. A provenance observation about how the stream was authored, not a playability claim. Renders as the `Deprecated combination` chip on the Profile line |
-| `cm_version` | string | optional | Content-mapping version from L254: `"CM v4.0"` or `"CM v2.9"`. Absent under `--no-rpu` |
+| `cm_version` | string | optional | Content-mapping version from L254, as a cumulative readout over the RPUs read: `"CM v4.0"` when every one carries L254, `"CM v2.9"` when none does, `"CM v2.9 + v4.0"` when both kinds were read (see `mixed`). A sampled report reads a spread of RPUs, so it can miss a mix in either direction; `--full` and sidecars are exhaustive. Absent under `--no-rpu` |
 | `l5_active_areas` | array of `ActiveArea` | omitted when empty | Distinct L5 active areas seen. A sampled set unless `--full` or a sidecar (both exhaustive) |
 | `l5_assumed_canvas` | object `{width, height}` | optional | Present only for DV sidecars, which record no resolution: the canvas (3840x2160) the active-area dimensions were computed against |
 | `mastering_display` | `MasteringDisplay` | optional | The DV grade's own mastering display (see the `MasteringDisplay` section). Its `primaries` is filled only from a recognized L9 (`primaries_level` 9) or a DV XML Level-0 (`primaries_level` 0); a CM v2.9 RPU carries no display gamut, so the field is luminance-only there |
@@ -559,6 +559,7 @@ SL-HDR metadata predates the current MDCV box for the third.
 | `coverage` | string | always | What the DV facts rest on: `"sampled"` (a spread of RPUs — the union fields may be incomplete), `"full"` (every RPU was read: `--full`, or a sidecar, exhaustive by construction), or `"none"` (no RPU was read: `--no-rpu`, or a container config whose track yielded no parseable RPU — `rpu_count` is `0` and the section is built from the config alone) |
 | `metadata_cadence` | `MetadataCadence` | optional | Whether the dynamic metadata is authored shot-by-shot or frame-by-frame; see below. Present under `--full` and for DV sidecars; absent for sampled video runs (no adjacent frames to compare) and `--no-rpu` |
 | `census` | `DvCensus` | optional | Exhaustive per-level census. Present under `--full` and for DV sidecars; absent for sampled video runs and `--no-rpu` |
+| `mixed` | `MixedRpu` | optional | Present only when one of the single-valued RPU fields read more than one distinct value: every value, listed (see the `MixedRpu` section). Absent under `--no-rpu` |
 
 ### `FelBrightnessExpansion`
 
@@ -661,6 +662,39 @@ so a consumer can see how decisive the verdict was.
 | `frame_pairs` | integer | always | Consecutive-frame DM comparisons made (frames minus 1 on an exhaustive read) |
 | `changed_pairs` | integer | always | How many of those comparisons differed |
 
+### `MixedRpu`
+
+Mixed metadata. A real production carries one profile, one content-mapping version, one grade
+mastering display, one L6, one L9 and one L11 across the whole title, yet some releases are
+detected with RPUs that disagree on one of them. For each field that read more than one
+distinct value, this object lists all of them, the way `dovi_tool info --summary` does. An
+observation, not a verdict: no value is preferred, and no cause is inferred.
+
+The ordinary single fields beside it (`profile` aside, see its row) keep the **first value
+read**, exactly as on any other report.
+Every check that needs one value **abstains** when this object holds several: the HDR section's
+L6 fallbacks (`hdr.mastering_display`, `hdr.content_light`, and the L9 tag on the former),
+`fel_brightness_expansion`, `mastering_primaries_mismatch`, and, when `profile` is the mixed
+form, the compatibility digit and the colour a profile defines.
+
+Each list appears only when it holds two or more values, in order of first appearance
+(`rpu_profile` sorted), and records at most 32. Values are compared as reported, so two raw
+codes that convert to the same nits or the same gamut name are one value. An RPU lacking a level
+adds nothing to that level's list: absence is not a value. On a sampled report the lists cover
+the RPUs read, so they can be incomplete; `--full` and sidecars are exhaustive.
+
+| Field | Type | Presence | Description |
+|---|---|---|---|
+| `rpu_profile` | array of integer | optional | Profile numbers as libdovi reads each RPU. A container DV config keeps `profile` authoritative even so |
+| `cm_version` | array of string | optional | `["CM v2.9", "CM v4.0"]` when both kinds were read |
+| `mastering_display` | array of `MasteringDisplay` | optional | The grade's mastering luminance ranges (`max_luminance`, `min_luminance`; `primaries` and `primaries_level` are always absent here). Listed apart from the gamuts because an RPU's DM header and its L9 vary independently |
+| `l6` | array of `L6` | optional | Every distinct L6 block |
+| `l9_mastering` | array of string | optional | Every distinct L9 gamut name, from the `l9_mastering` value set |
+| `l11` | array of object | optional | Every distinct L11 block, each shaped like `l11` |
+
+The text report lists each field's values on its own line, joined with ` + `, with a `mixed`
+chip, and takes the sampled footnote mark on a sampled read.
+
 ### `DvCensus`
 
 Exhaustive per-RPU statistics, only produced when every RPU in the title was scanned.
@@ -755,7 +789,7 @@ just the RPU-derived ones. The DV section is built from the container configurat
 `color`'s spec-defined fill and `pq_reshaping`, both of which need only the container's
 declared profile and id); everything RPU-derived (`el_type`, `reconstructed_bit_depth`,
 `cm_version`, L5/L6/L9/L11 fields, `mastering_display`, `trim_targets`, `metadata_cadence`,
-`census`, `unconverted_dual_layer_rpu`) is absent, `rpu_count` is `0`, and `coverage` is `"none"`. `hdr10plus` and `sl_hdr` are entirely absent
+`census`, `unconverted_dual_layer_rpu`, `mixed`) is absent, `rpu_count` is `0`, and `coverage` is `"none"`. `hdr10plus` and `sl_hdr` are entirely absent
 (their only carriage is in-frame), SEI-sourced `hdr.mastering_display`/`hdr.content_light` fall away
 (container-box values still report), and `hdr_vivid` survives only via the MP4 `cuvv`
 declaration — `version` alone with `coverage` `"none"`, no `system_start_code`, no
@@ -849,6 +883,16 @@ pacing, not content: nothing in them appears in, or changes, the `Report`.
 
 ## Version history
 
+- **3.1**: added `dolby_vision.mixed` (additive), the mixed-metadata report: present only when the
+  RPUs read disagree on a value a real title holds constant (profile, CM version, grade
+  mastering display, L6, L9, L11), listing every distinct value the way `dovi_tool` does.
+  `"CM v2.9 + v4.0"` joins the `cm_version` set, and a config-less input whose RPUs disagree on
+  the profile reports the new `profile` form `"5 + 8"` with no compatibility digit. The checks
+  that need a single value abstain on such inputs: the HDR section's L6 fallbacks,
+  `fel_brightness_expansion`, `mastering_primaries_mismatch`, and the profile-derived
+  compatibility digit and colour. Previously such a file reported the first value read for
+  each field, and `"CM v4.0"` whenever any RPU read carried L254, even when most of the title
+  is CM v2.9. Inputs whose RPUs agree report exactly as before. Ships in hdrprobe 1.1.0.
 - **3.0**: the 1.0.0 contract (**breaking**). Dolby Vision colour and compatibility
   provenance, the shape and provenance alignments, and the format-coverage growth of the
   1.0.0 cycle, batched into one bump so consumers adapt once. The eight numbered items are
