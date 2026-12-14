@@ -10,7 +10,7 @@ relevant section and the code it points at before non-trivial changes.
 
 ```sh
 cargo build --release          # binary at target/release/hdrprobe
-cargo test                     # 555 unit tests
+cargo test                     # 556 unit tests
 cargo clippy --release         # must stay at zero warnings
 ./target/release/hdrprobe testfiles/integration/ -q   # one-line report per corpus file
 ```
@@ -658,8 +658,9 @@ never parse bytes native-endian.
   **Title-stable single values are a cumulative readout, never a vote** (issue #14). A real
   production holds the RPU profile, CM version, grade mastering display, L6, L9 and L11 constant,
   so `DvAggregate` keeps every *distinct* value of each, and any field with more than one fills
-  `dolby_vision.mixed` (text: every value on its line, joined ` + `, with a `mixed` chip), the
-  splice report, modelled on `dovi_tool info --summary`, which lists them the same way. Real
+  `dolby_vision.mixed` (text: every value on its line, joined ` + `, with a `mixed` chip, which
+  `-q` also appends to its DV part), the splice report, modelled on `dovi_tool info --summary`,
+  which lists them the same way. Real
   WEB-DLs carry a few seconds of CM v4.0 intro over a CM v2.9 feature; the old latches said v4.0
   and showed the intro's mastering/L6/L9 on every run, because the sampler's head run always
   lands in the intro. The single fields keep the first value (so every unspliced report is

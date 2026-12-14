@@ -837,7 +837,9 @@ pub fn render_divider(o: &RenderOpts) -> String {
 /// One-line summary for `--quiet` — one line *per video track*: a
 /// single-track file keeps the exact historical shape, a multi-track file
 /// tags each line `[k/N]` so per-track facts stay unambiguous and
-/// grep/awk-friendly.
+/// grep/awk-friendly. A spliced RPU stream (`dolby_vision.mixed`) appends the
+/// text report's `(mixed)` chip to the DV part, so a library scan surfaces
+/// it without JSON; every unspliced line is unchanged.
 pub fn render_quiet(r: &Report) -> String {
     let n = r.video_tracks.len();
     r.video_tracks
@@ -846,7 +848,8 @@ pub fn render_quiet(r: &Report) -> String {
         .map(|(i, t)| {
             let mut parts = Vec::new();
             if let Some(dv) = &t.dolby_vision {
-                parts.push(format!("DV {}", dv.profile.clone()));
+                let mixed = if dv.mixed.is_some() { " (mixed)" } else { "" };
+                parts.push(format!("DV {}{mixed}", dv.profile));
             }
             if let Some(hdr) = &t.hdr {
                 parts.push(hdr.format.clone());
@@ -2038,6 +2041,24 @@ mod tests {
         assert_eq!(two, "show.mkv [1/2]  SDR · 3840×2160\nshow.mkv [2/2]  SDR · 1920×1080");
     }
 
+    /// A spliced RPU stream carries the `(mixed)` chip on its quiet line; the
+    /// same track without `mixed` keeps the historical shape.
+    #[test]
+    fn quiet_line_marks_a_splice() {
+        let mut track = test_track("HEVC", 3840, None);
+        track.dolby_vision = Some(dv_fixture());
+        let plain = render_quiet(&test_report(vec![track]));
+        assert_eq!(plain, "show.mkv  DV 8.5 · SDR · 3840×2160");
+        let mut track = test_track("HEVC", 3840, None);
+        let mut dv = dv_fixture();
+        dv.mixed = Some(crate::model::MixedRpu {
+            cm_version: vec!["CM v2.9".into(), "CM v4.0".into()],
+            ..Default::default()
+        });
+        track.dolby_vision = Some(dv);
+        let spliced = render_quiet(&test_report(vec![track]));
+        assert_eq!(spliced, "show.mkv  DV 8.5 (mixed) · SDR · 3840×2160");
+    }
 
     /// The between-reports divider is a full-width heavy rule (`━`, distinct
     /// from the section rules' light `─` but the same columns), bare when
